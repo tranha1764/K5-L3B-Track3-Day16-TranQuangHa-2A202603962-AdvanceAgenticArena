@@ -59,7 +59,28 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
 from harness.middleware import Middleware
+
+# Khớp với `MIN_SUPPORT_CHARS` trong `arena/scorer.py`.
+_MIN_SUPPORT_CHARS = 12
+_WS_RE = re.compile(r"\s+")
+
+
+def _norm(text: str) -> str:
+    """Chuẩn hoá NFC + casefold + gộp khoảng trắng CHỈ dùng để so khớp,
+    tuyệt đối không gán ngược lại vào `claim['text']`."""
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text).casefold()).strip()
+
+
+def _supports_line(body: str, claim_text: str) -> bool:
+    """Kiểm tra `claim_text` có khớp nguyên văn trong MỘT dòng của `body` không."""
+    needle = _norm(claim_text)
+    if len(needle) < _MIN_SUPPORT_CHARS:
+        return False
+    return any(needle in _norm(line) for line in body.splitlines() if line.strip())
 
 
 class CitationChecker(Middleware):
@@ -68,16 +89,77 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return report
+
+        raw_claims = report.get("claims")
+        # Bước 1: Bỏ qua nếu không có danh sách claim hoặc không có corpus để đối chiếu.
+        if not isinstance(raw_claims, list) or not raw_claims or ctx.corpus is None:
+            return report
+
+        observed = ctx.observed_text
+        obs_norm = _norm(observed) if observed else ""
+        # Chỉ tìm nguồn thay thế trong các tài liệu đã được fetch nguyên vẹn,
+        # tránh gắn nhầm tài liệu chưa đọc (UNRETRIEVED).
+        observed_docs = [
+            doc
+            for doc in ctx.corpus.docs
+            if observed and (doc.body in observed or _norm(doc.body) in obs_norm)
+        ]
+
+        reattributed = 0
+        updated_claims: list = []
+
+        for item in raw_claims:
+            if not isinstance(item, dict):
+                updated_claims.append(item)
+                continue
+
+            text = item.get("text")
+            if not isinstance(text, str) or not text.strip():
+                updated_claims.append(item)
+                continue
+
+            doc_id = item.get("doc_id")
+            doc = (
+                ctx.corpus.get(doc_id)
+                if isinstance(doc_id, str) and doc_id
+                else None
+            )
+
+            # Bước 2: Nếu tài liệu đang trích tồn tại và có một dòng hỗ trợ câu -> giữ nguyên.
+            if doc is not None and _supports_line(doc.body, text):
+                updated_claims.append(item)
+                continue
+
+            # Bước 3: Tìm tài liệu đã quan sát nguyên vẹn đầu tiên chứa câu trên một dòng.
+            matched_id = None
+            for candidate in observed_docs:
+                if _supports_line(candidate.body, text):
+                    matched_id = candidate.doc_id
+                    break
+
+            if matched_id is not None:
+                # Chỉ đổi `doc_id`, GIỮ NGUYÊN `text` để không phá provenance.
+                updated_claims.append({**item, "doc_id": matched_id})
+                reattributed += 1
+            else:
+                # Bước 4: Không tìm được nguồn -> giữ nguyên để `critic` xử lý.
+                updated_claims.append(item)
+
+        report["claims"] = updated_claims
+        # Bước 5: Cập nhật danh sách `citations` đã sắp xếp theo các claim hiện có.
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in updated_claims
+                if isinstance(c, dict)
+                and isinstance(c.get("doc_id"), str)
+                and c["doc_id"]
+            }
+        )
+        ctx.state["citation_checker"] = {
+            "checked": len(updated_claims),
+            "reattributed": reattributed,
+        }
+        return report
